@@ -210,10 +210,14 @@ const (
 	decapEcnTable         = "decap-ecn"
 	innerTTLCheckTable    = "inner-ttl-check"
 	ttlDecTable           = "ttl-dec-table"
+	fdbTable              = "fdb-table"
+	vlanFloodTable        = "vlan-flood"
+	egressVlanTable       = "egress-vlan"
 	outputTable           = "output-table"
 	DefaultVlanId         = 1
 
 	skipOuterTTLDecAttr = 0 // Instance of PACKET_FIELD_NUM_PACKET_ATTRIBUTE_8
+	egressVlanAttr      = 0 // Instance of PACKET_FIELD_NUM_PACKET_ATTRIBUTE_16
 )
 
 type macTracker struct {
@@ -950,6 +954,11 @@ func (sw *saiSwitch) CreateSwitch(ctx context.Context, req *saipb.CreateSwitchRe
 		return nil, err
 	}
 
+	err = sw.createFDBAndEgressVlanTables(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	err = sw.createOutputTable(ctx, fmt.Sprint(cpuPortID))
 	if err != nil {
 		return nil, err
@@ -1419,6 +1428,79 @@ func (sw *saiSwitch) createInnerTTLCheckTable(ctx context.Context) error {
 	return nil
 }
 
+func (sw *saiSwitch) createFDBAndEgressVlanTables(ctx context.Context) error {
+	if _, err := sw.dataplane.TableCreate(ctx, &fwdpb.TableCreateRequest{
+		ContextId: &fwdpb.ContextId{Id: sw.dataplane.ID()},
+		Desc: &fwdpb.TableDesc{
+			TableId:   &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: vlanFloodTable}},
+			TableType: fwdpb.TableType_TABLE_TYPE_EXACT,
+			Actions:   []*fwdpb.ActionDesc{{ActionType: fwdpb.ActionType_ACTION_TYPE_CONTINUE}},
+			Table: &fwdpb.TableDesc_Exact{
+				Exact: &fwdpb.ExactTableDesc{
+					FieldIds: []*fwdpb.PacketFieldId{{
+						Field: &fwdpb.PacketField{
+							FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ATTRIBUTE_16,
+							Instance: egressVlanAttr,
+						},
+					}},
+				},
+			},
+		},
+	}); err != nil {
+		return err
+	}
+
+	_, err := sw.dataplane.TableCreate(ctx, &fwdpb.TableCreateRequest{
+		ContextId: &fwdpb.ContextId{Id: sw.dataplane.ID()},
+		Desc: &fwdpb.TableDesc{
+			TableId:   &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: fdbTable}},
+			TableType: fwdpb.TableType_TABLE_TYPE_EXACT,
+			Actions:   []*fwdpb.ActionDesc{fwdconfig.Action(fwdconfig.LookupAction(vlanFloodTable)).Build()},
+			Table: &fwdpb.TableDesc_Exact{
+				Exact: &fwdpb.ExactTableDesc{
+					FieldIds: []*fwdpb.PacketFieldId{{
+						Field: &fwdpb.PacketField{
+							FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ATTRIBUTE_16,
+							Instance: egressVlanAttr,
+						},
+					}, {
+						Field: &fwdpb.PacketField{
+							FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_ETHER_MAC_DST,
+						},
+					}},
+				},
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	_, err = sw.dataplane.TableCreate(ctx, &fwdpb.TableCreateRequest{
+		ContextId: &fwdpb.ContextId{Id: sw.dataplane.ID()},
+		Desc: &fwdpb.TableDesc{
+			TableId:   &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: egressVlanTable}},
+			TableType: fwdpb.TableType_TABLE_TYPE_EXACT,
+			Actions:   []*fwdpb.ActionDesc{{ActionType: fwdpb.ActionType_ACTION_TYPE_CONTINUE}},
+			Table: &fwdpb.TableDesc_Exact{
+				Exact: &fwdpb.ExactTableDesc{
+					FieldIds: []*fwdpb.PacketFieldId{{
+						Field: &fwdpb.PacketField{
+							FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ATTRIBUTE_16,
+							Instance: egressVlanAttr,
+						},
+					}, {
+						Field: &fwdpb.PacketField{
+							FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_TARGET_EGRESS_PORT,
+						},
+					}},
+				},
+			},
+		},
+	})
+	return err
+}
+
 func (sw *saiSwitch) createOutputTable(ctx context.Context, cpuPortID string) error {
 	_, err := sw.dataplane.TableCreate(ctx, &fwdpb.TableCreateRequest{
 		ContextId: &fwdpb.ContextId{Id: sw.dataplane.ID()},
@@ -1485,6 +1567,8 @@ func (sw *saiSwitch) createOutputTable(ctx context.Context, cpuPortID string) er
 		fwdconfig.EncapAction(fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET),                                                                           // Encap L2 header.
 		fwdconfig.LookupAction(NeighborTable),                                                                                                           // Lookup in the neighbor table.
 		fwdconfig.LookupAction(SRCMACTable),                                                                                                             // Update source mac
+		fwdconfig.LookupAction(fdbTable),                                                                                                                // Resolve VLAN member egress port if FDB entry exists.
+		fwdconfig.LookupAction(egressVlanTable),                                                                                                         // Add 802.1Q VLAN tag if egress port is tagged member.
 	).AppendEntry(
 		fwdconfig.EntryDesc(fwdconfig.ExactEntry(fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ACTION).WithBytes([]byte{2}))), // COPY AND DROP
 		fwdconfig.TransmitAction(cpuPortID),
@@ -1497,6 +1581,8 @@ func (sw *saiSwitch) createOutputTable(ctx context.Context, cpuPortID string) er
 		fwdconfig.EncapAction(fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET),   // Encap L2 header.
 		fwdconfig.LookupAction(NeighborTable),                                   // Lookup in the neighbor table.
 		fwdconfig.LookupAction(SRCMACTable),                                     // Update source mac
+		fwdconfig.LookupAction(fdbTable),                                        // Resolve VLAN member egress port if FDB entry exists.
+		fwdconfig.LookupAction(egressVlanTable),                                 // Add 802.1Q VLAN tag if egress port is tagged member.
 	)
 	if _, err := sw.dataplane.TableEntryAdd(ctx, req.Build()); err != nil {
 		return err

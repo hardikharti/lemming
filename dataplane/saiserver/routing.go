@@ -1135,13 +1135,85 @@ func (ri *routerInterface) removeVlanMemberInput(ctx context.Context, vid uint32
 	return err
 }
 
-func (ri *routerInterface) updateVlanOutputIface(ctx context.Context, info *vlanRIFInfo, _ []*vlanMember) error {
+func (ri *routerInterface) programVlanMemberEgressTag(ctx context.Context, vid uint32, portID uint64) error {
+	req := fwdconfig.TableEntryAddRequest(ri.dataplane.ID(), egressVlanTable).
+		AppendEntry(
+			fwdconfig.EntryDesc(fwdconfig.ExactEntry(
+				fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ATTRIBUTE_16).
+					WithBytes(binary.BigEndian.AppendUint16(nil, uint16(vid))),
+				fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_TARGET_EGRESS_PORT).WithUint64(portID),
+			)),
+			fwdconfig.EncapAction(fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET_VLAN),
+			fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_VLAN_TAG).WithValue(binary.BigEndian.AppendUint16(nil, uint16(vid))),
+		).Build()
+	_, err := ri.dataplane.TableEntryAdd(ctx, req)
+	return err
+}
+
+func (ri *routerInterface) removeVlanMemberEgressTag(ctx context.Context, vid uint32, portID uint64) error {
+	_, err := ri.dataplane.TableEntryRemove(ctx, fwdconfig.TableEntryRemoveRequest(ri.dataplane.ID(), egressVlanTable).
+		AppendEntry(
+			fwdconfig.EntryDesc(fwdconfig.ExactEntry(
+				fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ATTRIBUTE_16).
+					WithBytes(binary.BigEndian.AppendUint16(nil, uint16(vid))),
+				fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_TARGET_EGRESS_PORT).WithUint64(portID),
+			)),
+		).Build())
+	return err
+}
+
+func (ri *routerInterface) updateVlanOutputIface(ctx context.Context, info *vlanRIFInfo, members []*vlanMember) error {
+	outActions := []fwdconfig.ActionDescBuilder{
+		fwdconfig.FlowCounterAction(info.outCounter),
+		fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ATTRIBUTE_16).
+			WithFieldIDInstance(egressVlanAttr).
+			WithValue(binary.BigEndian.AppendUint16(nil, uint16(info.vid))),
+	}
 	outReq := fwdconfig.TableEntryAddRequest(ri.dataplane.ID(), outputIfaceTable).
 		AppendEntry(
 			fwdconfig.EntryDesc(fwdconfig.ExactEntry(fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_OUTPUT_IFACE).WithUint64(info.rifID))),
-			fwdconfig.FlowCounterAction(info.outCounter),
+			outActions...,
 		).Build()
-	_, err := ri.dataplane.TableEntryAdd(ctx, outReq)
+	if _, err := ri.dataplane.TableEntryAdd(ctx, outReq); err != nil {
+		return err
+	}
+
+	var floodActions []fwdconfig.ActionDescBuilder
+	switch len(members) {
+	case 0:
+		floodActions = append(floodActions, fwdconfig.DropAction())
+	case 1:
+		floodActions = append(floodActions,
+			fwdconfig.TransmitAction(fmt.Sprint(members[0].PortID)),
+			fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_TARGET_EGRESS_PORT).WithUint64Value(members[0].PortID),
+		)
+	default:
+		for _, m := range members[:len(members)-1] {
+			ma := fwdconfig.MirrorAction().WithPort(fmt.Sprint(m.PortID), fwdpb.PortAction_PORT_ACTION_WRITE)
+			if m.Mode == saipb.VlanTaggingMode_VLAN_TAGGING_MODE_TAGGED {
+				ma.WithActions(
+					fwdconfig.Action(fwdconfig.EncapAction(fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET_VLAN)),
+					fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_VLAN_TAG).
+						WithValue(binary.BigEndian.AppendUint16(nil, uint16(info.vid)))),
+				)
+			}
+			floodActions = append(floodActions, ma)
+		}
+		last := members[len(members)-1]
+		floodActions = append(floodActions,
+			fwdconfig.TransmitAction(fmt.Sprint(last.PortID)),
+			fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_TARGET_EGRESS_PORT).WithUint64Value(last.PortID),
+		)
+	}
+	floodReq := fwdconfig.TableEntryAddRequest(ri.dataplane.ID(), vlanFloodTable).
+		AppendEntry(
+			fwdconfig.EntryDesc(fwdconfig.ExactEntry(
+				fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ATTRIBUTE_16).
+					WithBytes(binary.BigEndian.AppendUint16(nil, uint16(info.vid))),
+			)),
+			floodActions...,
+		).Build()
+	_, err := ri.dataplane.TableEntryAdd(ctx, floodReq)
 	return err
 }
 
@@ -1174,6 +1246,11 @@ func (ri *routerInterface) onVlanMemberAdded(ctx context.Context, vlanOID uint64
 		if err := ri.programVlanMemberInput(ctx, info, m); err != nil {
 			return err
 		}
+		if m.Mode == saipb.VlanTaggingMode_VLAN_TAGGING_MODE_TAGGED {
+			if err := ri.programVlanMemberEgressTag(ctx, info.vid, m.PortID); err != nil {
+				return err
+			}
+		}
 		if err := ri.updateVlanOutputIface(ctx, info, members); err != nil {
 			return err
 		}
@@ -1188,6 +1265,11 @@ func (ri *routerInterface) onVlanMemberRemoved(ctx context.Context, vlanOID uint
 	for _, info := range ri.getVlanRIFInfos(vlanOID) {
 		if err := ri.removeVlanMemberInput(ctx, info.vid, m); err != nil {
 			slog.WarnContext(ctx, "failed to remove inputIfaceTable entry for VLAN member", "err", err)
+		}
+		if m.Mode == saipb.VlanTaggingMode_VLAN_TAGGING_MODE_TAGGED {
+			if err := ri.removeVlanMemberEgressTag(ctx, info.vid, m.PortID); err != nil {
+				slog.WarnContext(ctx, "failed to remove egressVlanTable entry for VLAN member", "err", err)
+			}
 		}
 		if err := ri.updateVlanOutputIface(ctx, info, remainingMembers); err != nil {
 			slog.WarnContext(ctx, "failed to update outputIfaceTable entry for VLAN RIF", "err", err)
@@ -1273,6 +1355,12 @@ func (ri *routerInterface) CreateRouterInterface(ctx context.Context, req *saipb
 			if err := ri.programVlanMemberInput(ctx, info, m); err != nil {
 				rollbackVlanRIF()
 				return nil, err
+			}
+			if m.Mode == saipb.VlanTaggingMode_VLAN_TAGGING_MODE_TAGGED {
+				if err := ri.programVlanMemberEgressTag(ctx, info.vid, m.PortID); err != nil {
+					rollbackVlanRIF()
+					return nil, err
+				}
 			}
 		}
 		if err := ri.updateVlanOutputIface(ctx, info, members); err != nil {
@@ -1427,12 +1515,14 @@ func (ri *routerInterface) RemoveRouterInterface(ctx context.Context, req *saipb
 	case saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_VLAN:
 		ri.mu.Lock()
 		info := ri.vlanRIFs[req.GetOid()]
+		lastOnVlan := false
 		if info != nil {
 			delete(ri.vlanRIFs, req.GetOid())
 			if rifs := ri.vlanToRIFs[info.vlanOID]; rifs != nil {
 				delete(rifs, req.GetOid())
 				if len(rifs) == 0 {
 					delete(ri.vlanToRIFs, info.vlanOID)
+					lastOnVlan = true
 				}
 			}
 		}
@@ -1452,6 +1542,22 @@ func (ri *routerInterface) RemoveRouterInterface(ctx context.Context, req *saipb
 				if err := ri.removeVlanMemberInput(ctx, vid, m); err != nil {
 					slog.WarnContext(ctx, "failed to remove inputIfaceTable entry for VLAN RouterInterface", "err", err)
 				}
+				if m.Mode == saipb.VlanTaggingMode_VLAN_TAGGING_MODE_TAGGED {
+					if err := ri.removeVlanMemberEgressTag(ctx, vid, m.PortID); err != nil {
+						slog.WarnContext(ctx, "failed to remove egressVlanTable entry for VLAN RouterInterface", "err", err)
+					}
+				}
+			}
+		}
+		if lastOnVlan {
+			if _, err := ri.dataplane.TableEntryRemove(ctx, fwdconfig.TableEntryRemoveRequest(ri.dataplane.ID(), vlanFloodTable).
+				AppendEntry(
+					fwdconfig.EntryDesc(fwdconfig.ExactEntry(
+						fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ATTRIBUTE_16).
+							WithBytes(binary.BigEndian.AppendUint16(nil, uint16(vid))),
+					)),
+				).Build()); err != nil {
+				slog.WarnContext(ctx, "failed to remove vlanFloodTable entry for RouterInterface", "err", err)
 			}
 		}
 

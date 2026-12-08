@@ -20,8 +20,11 @@ import (
 	"fmt"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
 	"github.com/openconfig/gnmi/errdiff"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -1974,19 +1977,28 @@ func TestLoopbackRouterInterfaceAndMyMacRefCount(t *testing.T) {
 	}
 }
 
-func TestVlanRouterInterface(t *testing.T) {
+func TestVlanRouterInterfaceAndFdb(t *testing.T) {
 	dplane := &fakeSwitchDataplane{
 		ctx: fwdcontext.New("foo", "foo"),
 	}
+	var vlanCli saipb.VlanClient
+	var brCli saipb.BridgeClient
+	var riCli saipb.RouterInterfaceClient
+	var fdbCli saipb.FdbClient
 	conn, mgr, stopFn := newTestServer(t, func(mgr *attrmgr.AttrMgr, srv *grpc.Server) {
-		if _, err := newSwitch(mgr, dplane, srv, &dplaneopts.Options{}); err != nil {
+		sw, err := newSwitch(mgr, dplane, srv, &dplaneopts.Options{})
+		if err != nil {
 			t.Fatalf("newSwitch failed: %v", err)
+		}
+		if _, err := newFdb(mgr, dplane, srv, sw.vlan); err != nil {
+			t.Fatalf("newFdb failed: %v", err)
 		}
 	})
 	defer stopFn()
-	vlanCli := saipb.NewVlanClient(conn)
-	brCli := saipb.NewBridgeClient(conn)
-	riCli := saipb.NewRouterInterfaceClient(conn)
+	vlanCli = saipb.NewVlanClient(conn)
+	brCli = saipb.NewBridgeClient(conn)
+	riCli = saipb.NewRouterInterfaceClient(conn)
+	fdbCli = saipb.NewFdbClient(conn)
 
 	ctx := context.Background()
 	mgr.StoreAttributes(1, &saipb.SwitchAttribute{DefaultStpInstId: proto.Uint64(99)})
@@ -2038,10 +2050,12 @@ func TestVlanRouterInterface(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify inputIfaceTable received entries for port 11 (tag 0) and port 12 (tag 100).
-	var gotPort11Tag0, gotPort12Tag100 bool
+	// Verify inputIfaceTable received entries for port 11 (tag 0) and port 12 (tag 100),
+	// and egressVlanTable received entry for (vid=100, port=12).
+	var gotPort11Tag0, gotPort12Tag100, gotEgressTag12 bool
 	for _, r := range dplane.gotEntryAddReqs {
-		if r.GetTableId().GetObjectId().GetId() == inputIfaceTable {
+		switch r.GetTableId().GetObjectId().GetId() {
+		case inputIfaceTable:
 			fields := r.GetEntries()[0].GetEntryDesc().GetExact().GetFields()
 			portNID := binary.BigEndian.Uint64(fields[0].GetBytes())
 			vlanTag := binary.BigEndian.Uint16(fields[1].GetBytes())
@@ -2051,10 +2065,41 @@ func TestVlanRouterInterface(t *testing.T) {
 			if portNID == 12 && vlanTag == 100 {
 				gotPort12Tag100 = true
 			}
+		case egressVlanTable:
+			fields := r.GetEntries()[0].GetEntryDesc().GetExact().GetFields()
+			vid := binary.BigEndian.Uint16(fields[0].GetBytes())
+			portID := binary.BigEndian.Uint64(fields[1].GetBytes())
+			if vid == 100 && portID == 12 {
+				gotEgressTag12 = true
+			}
 		}
 	}
-	if !gotPort11Tag0 || !gotPort12Tag100 {
-		t.Fatalf("missing VLAN RIF table entries: port11Tag0=%v port12Tag100=%v", gotPort11Tag0, gotPort12Tag100)
+	if !gotPort11Tag0 || !gotPort12Tag100 || !gotEgressTag12 {
+		t.Fatalf("missing VLAN RIF table entries: port11Tag0=%v port12Tag100=%v egressTag12=%v", gotPort11Tag0, gotPort12Tag100, gotEgressTag12)
+	}
+
+	// Program FDB entry pointing MAC to bp2 (port 12) and verify fdbTable add/remove.
+	dstMAC := []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x99}
+	if _, err := fdbCli.CreateFdbEntry(ctx, &saipb.CreateFdbEntryRequest{
+		Entry: &saipb.FdbEntry{
+			SwitchId:   1,
+			MacAddress: dstMAC,
+			BvId:       vlanResp.Oid,
+		},
+		Type:         saipb.FdbEntryType_FDB_ENTRY_TYPE_STATIC.Enum(),
+		PacketAction: saipb.PacketAction_PACKET_ACTION_FORWARD.Enum(),
+		BridgePortId: proto.Uint64(bp2.Oid),
+	}); err != nil {
+		t.Fatalf("CreateFdbEntry failed: %v", err)
+	}
+	var gotFdbAdd bool
+	for _, r := range dplane.gotEntryAddReqs {
+		if r.GetTableId().GetObjectId().GetId() == fdbTable {
+			gotFdbAdd = true
+		}
+	}
+	if !gotFdbAdd {
+		t.Fatalf("expected fdbTable entry add")
 	}
 
 	// I-7: Trunk port bp2 can belong to multiple TAGGED VLANs simultaneously.
@@ -2082,6 +2127,56 @@ func TestVlanRouterInterface(t *testing.T) {
 		t.Fatalf("RemoveVlanMember(m2Vlan200) failed: %v", err)
 	}
 
+	// I-8 + M-8: FDB flush defaults to DYNAMIC (preserves STATIC), SetFdbEntryAttribute NotFound, Flush invalid BvId error.
+	dynMAC := []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0xaa}
+	if _, err := fdbCli.CreateFdbEntry(ctx, &saipb.CreateFdbEntryRequest{
+		Entry: &saipb.FdbEntry{
+			SwitchId:   1,
+			MacAddress: dynMAC,
+			BvId:       vlanResp.Oid,
+		},
+		Type:         saipb.FdbEntryType_FDB_ENTRY_TYPE_DYNAMIC.Enum(),
+		PacketAction: saipb.PacketAction_PACKET_ACTION_FORWARD.Enum(),
+		BridgePortId: proto.Uint64(bp2.Oid),
+	}); err != nil {
+		t.Fatalf("CreateFdbEntry(dynamic) failed: %v", err)
+	}
+	if _, err := fdbCli.FlushFdbEntries(ctx, &saipb.FlushFdbEntriesRequest{
+		Switch: 1,
+		BvId:   proto.Uint64(vlanResp.Oid),
+	}); err != nil {
+		t.Fatalf("FlushFdbEntries(default nil EntryType) failed: %v", err)
+	}
+	if _, err := fdbCli.SetFdbEntryAttribute(ctx, &saipb.SetFdbEntryAttributeRequest{
+		Entry:        &saipb.FdbEntry{SwitchId: 1, MacAddress: dynMAC, BvId: vlanResp.Oid},
+		PacketAction: saipb.PacketAction_PACKET_ACTION_DROP.Enum(),
+	}); errdiff.Check(err, "NotFound") != "" {
+		t.Fatalf("SetFdbEntryAttribute(flushed dynamic) got err %v, want NotFound", err)
+	}
+	// Static dstMAC must still exist after default (dynamic-only) flush.
+	if _, err := fdbCli.SetFdbEntryAttribute(ctx, &saipb.SetFdbEntryAttributeRequest{
+		Entry:        &saipb.FdbEntry{SwitchId: 1, MacAddress: dstMAC, BvId: vlanResp.Oid},
+		PacketAction: saipb.PacketAction_PACKET_ACTION_DROP.Enum(),
+	}); err != nil {
+		t.Fatalf("static FDB entry was unexpectedly flushed by default FlushFdbEntries: %v", err)
+	}
+	if _, err := fdbCli.FlushFdbEntries(ctx, &saipb.FlushFdbEntriesRequest{
+		Switch: 1,
+		BvId:   proto.Uint64(99999),
+	}); errdiff.Check(err, "NotFound") != "" {
+		t.Fatalf("FlushFdbEntries(invalid BvId) got err %v, want NotFound", err)
+	}
+
+	if _, err := fdbCli.RemoveFdbEntry(ctx, &saipb.RemoveFdbEntryRequest{
+		Entry: &saipb.FdbEntry{
+			SwitchId:   1,
+			MacAddress: dstMAC,
+			BvId:       vlanResp.Oid,
+		},
+	}); err != nil {
+		t.Fatalf("RemoveFdbEntry failed: %v", err)
+	}
+
 	// Remove tagged member, then remove VLAN RIF and check clean teardown.
 	if _, err := vlanCli.RemoveVlanMember(ctx, &saipb.RemoveVlanMemberRequest{Oid: m2Resp.Oid}); err != nil {
 		t.Fatalf("RemoveVlanMember failed: %v", err)
@@ -2093,10 +2188,223 @@ func TestVlanRouterInterface(t *testing.T) {
 	for _, r := range dplane.gotEntryRemoveReqs {
 		removedTables[r.GetTableId().GetObjectId().GetId()] = true
 	}
-	for _, tbl := range []string{inputIfaceTable, outputIfaceTable, IngressVRFTable, SRCMACTable, MyMacTable} {
+	for _, tbl := range []string{inputIfaceTable, outputIfaceTable, IngressVRFTable, SRCMACTable, MyMacTable, egressVlanTable, vlanFloodTable, fdbTable} {
 		if !removedTables[tbl] {
 			t.Errorf("expected removal in table %s", tbl)
 		}
+	}
+}
+
+// I-6: Verify routed traffic to a VLAN RIF with no FDB hit floods across all VLAN members
+// (reaching members[1] even when tagged), and installing an FDB entry stops flooding to members[0].
+func TestVlanFloodingAndFdbPacket(t *testing.T) {
+	ctx := context.Background()
+	mgr := attrmgr.New()
+	grpcSrv := grpc.NewServer(grpc.UnaryInterceptor(mgr.Interceptor))
+	srv, err := New(ctx, mgr, grpcSrv, &dplaneopts.Options{PortType: fwdpb.PortType_PORT_TYPE_FAKE})
+	if err != nil {
+		t.Fatalf("saiserver.New() failed: %v", err)
+	}
+	fwdCtx, err := srv.FindContext(&fwdpb.ContextId{Id: srv.ID()})
+	if err != nil {
+		t.Fatalf("FindContext() failed: %v", err)
+	}
+	portMgr := &capturingFakePortMgr{}
+	fwdCtx.FakePortManager = portMgr
+	t.Cleanup(portMgr.Close)
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen() failed: %v", err)
+	}
+	go func() {
+		_ = grpcSrv.Serve(lis)
+	}()
+	t.Cleanup(grpcSrv.Stop)
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient() failed: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	swCli := saipb.NewSwitchClient(conn)
+	portCli := saipb.NewPortClient(conn)
+	brCli := saipb.NewBridgeClient(conn)
+	vlanCli := saipb.NewVlanClient(conn)
+	riCli := saipb.NewRouterInterfaceClient(conn)
+	nhCli := saipb.NewNextHopClient(conn)
+	routeCli := saipb.NewRouteClient(conn)
+	neighCli := saipb.NewNeighborClient(conn)
+	fdbCli := saipb.NewFdbClient(conn)
+
+	swResp, err := swCli.CreateSwitch(ctx, &saipb.CreateSwitchRequest{InitSwitch: proto.Bool(true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	swAttr, err := swCli.GetSwitchAttribute(ctx, &saipb.GetSwitchAttributeRequest{
+		Oid:      swResp.Oid,
+		AttrType: []saipb.SwitchAttr{saipb.SwitchAttr_SWITCH_ATTR_DEFAULT_VIRTUAL_ROUTER_ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaultVR := swAttr.GetAttr().GetDefaultVirtualRouterId()
+
+	pIn, err := portCli.CreatePort(ctx, &saipb.CreatePortRequest{Switch: swResp.Oid, HwLaneList: []uint32{1}, AdminState: proto.Bool(true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pM0, err := portCli.CreatePort(ctx, &saipb.CreatePortRequest{Switch: swResp.Oid, HwLaneList: []uint32{2}, AdminState: proto.Bool(true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pM1, err := portCli.CreatePort(ctx, &saipb.CreatePortRequest{Switch: swResp.Oid, HwLaneList: []uint32{3}, AdminState: proto.Bool(true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bpM0, err := brCli.CreateBridgePort(ctx, &saipb.CreateBridgePortRequest{PortId: proto.Uint64(pM0.Oid)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bpM1, err := brCli.CreateBridgePort(ctx, &saipb.CreateBridgePortRequest{PortId: proto.Uint64(pM1.Oid)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vlanResp, err := vlanCli.CreateVlan(ctx, &saipb.CreateVlanRequest{Switch: swResp.Oid, VlanId: proto.Uint32(100)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vlanCli.CreateVlanMember(ctx, &saipb.CreateVlanMemberRequest{
+		Switch: swResp.Oid, VlanId: proto.Uint64(vlanResp.Oid), BridgePortId: proto.Uint64(bpM0.Oid),
+		VlanTaggingMode: saipb.VlanTaggingMode_VLAN_TAGGING_MODE_UNTAGGED.Enum(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vlanCli.CreateVlanMember(ctx, &saipb.CreateVlanMemberRequest{
+		Switch: swResp.Oid, VlanId: proto.Uint64(vlanResp.Oid), BridgePortId: proto.Uint64(bpM1.Oid),
+		VlanTaggingMode: saipb.VlanTaggingMode_VLAN_TAGGING_MODE_TAGGED.Enum(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	inMAC := net.HardwareAddr{0x02, 0x00, 0x01, 0x01, 0x01, 0x01}
+	vlanMAC := net.HardwareAddr{0x02, 0x00, 0x02, 0x02, 0x02, 0x02}
+	hostMAC := net.HardwareAddr{0x02, 0x00, 0xaa, 0xbb, 0xcc, 0xee}
+	srcMAC := net.HardwareAddr{0x02, 0x00, 0xaa, 0x00, 0x00, 0x01}
+
+	if _, err := riCli.CreateRouterInterface(ctx, &saipb.CreateRouterInterfaceRequest{
+		Switch: swResp.Oid, Type: saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_PORT.Enum(),
+		PortId: proto.Uint64(pIn.Oid), VirtualRouterId: proto.Uint64(defaultVR), SrcMacAddress: inMAC,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	vlanRif, err := riCli.CreateRouterInterface(ctx, &saipb.CreateRouterInterfaceRequest{
+		Switch: swResp.Oid, Type: saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_VLAN.Enum(),
+		VlanId: proto.Uint64(vlanResp.Oid), VirtualRouterId: proto.Uint64(defaultVR), SrcMacAddress: vlanMAC,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := neighCli.CreateNeighborEntry(ctx, &saipb.CreateNeighborEntryRequest{
+		Entry:         &saipb.NeighborEntry{SwitchId: swResp.Oid, RifId: vlanRif.Oid, IpAddress: net.ParseIP("198.51.100.2").To4()},
+		DstMacAddress: hostMAC,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nhResp, err := nhCli.CreateNextHop(ctx, &saipb.CreateNextHopRequest{
+		Switch: swResp.Oid, Type: saipb.NextHopType_NEXT_HOP_TYPE_IP.Enum(),
+		RouterInterfaceId: proto.Uint64(vlanRif.Oid), Ip: net.ParseIP("198.51.100.2").To4(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := routeCli.CreateRouteEntry(ctx, &saipb.CreateRouteEntryRequest{
+		Entry: &saipb.RouteEntry{
+			SwitchId: swResp.Oid, VrId: defaultVR,
+			Destination: &saipb.IpPrefix{Addr: net.ParseIP("198.51.100.2").To4(), Mask: []byte{0xff, 0xff, 0xff, 0xff}},
+		},
+		PacketAction: saipb.PacketAction_PACKET_ACTION_FORWARD.Enum(),
+		NextHopId:    proto.Uint64(nhResp.Oid),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	inject := func() {
+		buf := gopacket.NewSerializeBuffer()
+		opts := gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}
+		ipL := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolUDP, SrcIP: net.ParseIP("192.0.2.2").To4(), DstIP: net.ParseIP("198.51.100.2").To4()}
+		udpL := &layers.UDP{SrcPort: 1000, DstPort: 2000}
+		if err := udpL.SetNetworkLayerForChecksum(ipL); err != nil {
+			t.Fatal(err)
+		}
+		if err := gopacket.SerializeLayers(buf, opts,
+			&layers.Ethernet{SrcMAC: srcMAC, DstMAC: inMAC, EthernetType: layers.EthernetTypeIPv4},
+			ipL, udpL, gopacket.Payload([]byte("vlan-flood")),
+		); err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.InjectPacket(
+			&fwdpb.ContextId{Id: srv.ID()},
+			&fwdpb.PortId{ObjectId: &fwdpb.ObjectId{Id: fmt.Sprint(pIn.Oid)}},
+			fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET,
+			buf.Bytes(), nil, false, fwdpb.PortAction_PORT_ACTION_INPUT,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	portM0 := portMgr.ports["2"]
+	portM1 := portMgr.ports["3"]
+
+	// 1. No FDB entry: packet floods to BOTH members[0] (untagged) and members[1] (802.1Q VID=100).
+	inject()
+	select {
+	case frame := <-portM0.txCh:
+		pkt := gopacket.NewPacket(frame, layers.LayerTypeEthernet, gopacket.Default)
+		if pkt.Layer(layers.LayerTypeDot1Q) != nil {
+			t.Fatalf("expected untagged packet on members[0], got Dot1Q tag")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for flooded packet on members[0]")
+	}
+	select {
+	case frame := <-portM1.txCh:
+		pkt := gopacket.NewPacket(frame, layers.LayerTypeEthernet, gopacket.Default)
+		dot1q, ok := pkt.Layer(layers.LayerTypeDot1Q).(*layers.Dot1Q)
+		if !ok || dot1q.VLANIdentifier != 100 {
+			t.Fatalf("expected Dot1Q VID=100 on members[1], got %v", dot1q)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for flooded packet on members[1]")
+	}
+
+	// 2. Install FDB entry for hostMAC -> bpM1 (members[1]): packet goes ONLY to members[1] and stops flooding to members[0].
+	if _, err := fdbCli.CreateFdbEntry(ctx, &saipb.CreateFdbEntryRequest{
+		Entry:        &saipb.FdbEntry{SwitchId: swResp.Oid, MacAddress: hostMAC, BvId: vlanResp.Oid},
+		Type:         saipb.FdbEntryType_FDB_ENTRY_TYPE_STATIC.Enum(),
+		PacketAction: saipb.PacketAction_PACKET_ACTION_FORWARD.Enum(),
+		BridgePortId: proto.Uint64(bpM1.Oid),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	inject()
+	select {
+	case frame := <-portM1.txCh:
+		pkt := gopacket.NewPacket(frame, layers.LayerTypeEthernet, gopacket.Default)
+		dot1q, ok := pkt.Layer(layers.LayerTypeDot1Q).(*layers.Dot1Q)
+		if !ok || dot1q.VLANIdentifier != 100 {
+			t.Fatalf("expected Dot1Q VID=100 on members[1] via FDB, got %v", dot1q)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for FDB-directed packet on members[1]")
+	}
+	select {
+	case frame := <-portM0.txCh:
+		t.Fatalf("expected NO flooding to members[0] after FDB entry installed, got frame len=%d", len(frame))
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 
@@ -2180,3 +2488,176 @@ func TestSetVirtualRouterAttributeDefaultAndAttrless(t *testing.T) {
 	}
 }
 
+func TestUntaggedVlanMemberMigrationRoutingPacket(t *testing.T) {
+	ctx := context.Background()
+	rmgr := attrmgr.New()
+	grpcSrv := grpc.NewServer(grpc.UnaryInterceptor(rmgr.Interceptor))
+	srv, err := New(ctx, rmgr, grpcSrv, &dplaneopts.Options{PortType: fwdpb.PortType_PORT_TYPE_FAKE})
+	if err != nil {
+		t.Fatalf("saiserver.New() failed: %v", err)
+	}
+	fwdCtx, err := srv.FindContext(&fwdpb.ContextId{Id: srv.ID()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	portMgr := &capturingFakePortMgr{}
+	fwdCtx.FakePortManager = portMgr
+	t.Cleanup(portMgr.Close)
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = grpcSrv.Serve(lis) }()
+	t.Cleanup(grpcSrv.Stop)
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	swCli := saipb.NewSwitchClient(conn)
+	portCli := saipb.NewPortClient(conn)
+	vrCli := saipb.NewVirtualRouterClient(conn)
+	vlanCli := saipb.NewVlanClient(conn)
+	bridgeCli := saipb.NewBridgeClient(conn)
+	rifCli := saipb.NewRouterInterfaceClient(conn)
+	neighCli := saipb.NewNeighborClient(conn)
+	nhCli := saipb.NewNextHopClient(conn)
+	routeCli := saipb.NewRouteClient(conn)
+
+	swResp, err := swCli.CreateSwitch(ctx, &saipb.CreateSwitchRequest{InitSwitch: proto.Bool(true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p1, err := portCli.CreatePort(ctx, &saipb.CreatePortRequest{Switch: swResp.Oid, HwLaneList: []uint32{1}, AdminState: proto.Bool(true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := portCli.CreatePort(ctx, &saipb.CreatePortRequest{Switch: swResp.Oid, HwLaneList: []uint32{2}, AdminState: proto.Bool(true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bp1, err := bridgeCli.CreateBridgePort(ctx, &saipb.CreateBridgePortRequest{
+		PortId: proto.Uint64(p1.Oid),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vr100, err := vrCli.CreateVirtualRouter(ctx, &saipb.CreateVirtualRouterRequest{Switch: swResp.Oid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vr200, err := vrCli.CreateVirtualRouter(ctx, &saipb.CreateVirtualRouterRequest{Switch: swResp.Oid})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vlan100, err := vlanCli.CreateVlan(ctx, &saipb.CreateVlanRequest{Switch: swResp.Oid, VlanId: proto.Uint32(100)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vlan200, err := vlanCli.CreateVlan(ctx, &saipb.CreateVlanRequest{Switch: swResp.Oid, VlanId: proto.Uint32(200)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rifMac100 := net.HardwareAddr{0x02, 0x00, 0x10, 0x00, 0x00, 0x01}
+	rifMac200 := net.HardwareAddr{0x02, 0x00, 0x20, 0x00, 0x00, 0x01}
+	p2MAC := net.HardwareAddr{0x02, 0x00, 0x02, 0x00, 0x00, 0x01}
+	srcMAC := net.HardwareAddr{0x02, 0x00, 0xaa, 0x00, 0x00, 0x01}
+	nhMAC := net.HardwareAddr{0x02, 0x00, 0xbb, 0x00, 0x00, 0x01}
+
+	if _, err := rifCli.CreateRouterInterface(ctx, &saipb.CreateRouterInterfaceRequest{
+		Switch: swResp.Oid, Type: saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_VLAN.Enum(),
+		VlanId: proto.Uint64(vlan100.Oid), VirtualRouterId: proto.Uint64(vr100.Oid), SrcMacAddress: rifMac100,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rifCli.CreateRouterInterface(ctx, &saipb.CreateRouterInterfaceRequest{
+		Switch: swResp.Oid, Type: saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_VLAN.Enum(),
+		VlanId: proto.Uint64(vlan200.Oid), VirtualRouterId: proto.Uint64(vr200.Oid), SrcMacAddress: rifMac200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Put p1 untagged in VLAN 100 first, then migrate untagged to VLAN 200.
+	if _, err := vlanCli.CreateVlanMember(ctx, &saipb.CreateVlanMemberRequest{
+		Switch: swResp.Oid, VlanId: proto.Uint64(vlan100.Oid), BridgePortId: proto.Uint64(bp1.Oid),
+		VlanTaggingMode: saipb.VlanTaggingMode_VLAN_TAGGING_MODE_UNTAGGED.Enum(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vlanCli.CreateVlanMember(ctx, &saipb.CreateVlanMemberRequest{
+		Switch: swResp.Oid, VlanId: proto.Uint64(vlan200.Oid), BridgePortId: proto.Uint64(bp1.Oid),
+		VlanTaggingMode: saipb.VlanTaggingMode_VLAN_TAGGING_MODE_UNTAGGED.Enum(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	p2Rif, err := rifCli.CreateRouterInterface(ctx, &saipb.CreateRouterInterfaceRequest{
+		Switch: swResp.Oid, Type: saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_PORT.Enum(),
+		PortId: proto.Uint64(p2.Oid), VirtualRouterId: proto.Uint64(vr200.Oid), SrcMacAddress: p2MAC,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := neighCli.CreateNeighborEntry(ctx, &saipb.CreateNeighborEntryRequest{
+		Entry:         &saipb.NeighborEntry{SwitchId: swResp.Oid, RifId: p2Rif.Oid, IpAddress: net.ParseIP("198.51.100.2").To4()},
+		DstMacAddress: nhMAC,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nhResp, err := nhCli.CreateNextHop(ctx, &saipb.CreateNextHopRequest{
+		Switch: swResp.Oid, Type: saipb.NextHopType_NEXT_HOP_TYPE_IP.Enum(),
+		RouterInterfaceId: proto.Uint64(p2Rif.Oid), Ip: net.ParseIP("198.51.100.2").To4(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := routeCli.CreateRouteEntry(ctx, &saipb.CreateRouteEntryRequest{
+		Entry: &saipb.RouteEntry{
+			SwitchId: swResp.Oid, VrId: vr200.Oid,
+			Destination: &saipb.IpPrefix{Addr: net.ParseIP("198.51.100.2").To4(), Mask: []byte{0xff, 0xff, 0xff, 0xff}},
+		},
+		PacketAction: saipb.PacketAction_PACKET_ACTION_FORWARD.Enum(),
+		NextHopId:    proto.Uint64(nhResp.Oid),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := gopacket.NewSerializeBuffer()
+	opts := gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}
+	ipL := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolUDP, SrcIP: net.ParseIP("192.0.2.2").To4(), DstIP: net.ParseIP("198.51.100.2").To4()}
+	udpL := &layers.UDP{SrcPort: 1000, DstPort: 2000}
+	if err := udpL.SetNetworkLayerForChecksum(ipL); err != nil {
+		t.Fatal(err)
+	}
+	if err := gopacket.SerializeLayers(buf, opts,
+		&layers.Ethernet{SrcMAC: srcMAC, DstMAC: rifMac200, EthernetType: layers.EthernetTypeIPv4},
+		ipL, udpL, gopacket.Payload([]byte("vlan-migrate")),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.InjectPacket(
+		&fwdpb.ContextId{Id: srv.ID()},
+		&fwdpb.PortId{ObjectId: &fwdpb.ObjectId{Id: fmt.Sprint(p1.Oid)}},
+		fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET,
+		buf.Bytes(), nil, false, fwdpb.PortAction_PORT_ACTION_INPUT,
+	); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case frame := <-portMgr.ports["2"].txCh:
+		pkt := gopacket.NewPacket(frame, layers.LayerTypeEthernet, gopacket.Default)
+		eth := pkt.Layer(layers.LayerTypeEthernet).(*layers.Ethernet)
+		if !cmp.Equal([]byte(eth.SrcMAC), []byte(p2MAC)) || !cmp.Equal([]byte(eth.DstMAC), []byte(nhMAC)) {
+			t.Fatalf("unexpected routed frame MACs after VLAN migration: src=%v dst=%v", eth.SrcMAC, eth.DstMAC)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for packet routed via migrated VLAN 200 RIF")
+	}
+}
