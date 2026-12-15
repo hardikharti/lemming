@@ -256,3 +256,31 @@ func TestVXLANSportConfigAndComputeSourcePort(t *testing.T) {
 	}
 }
 
+func TestVXLANParseFlags(t *testing.T) {
+	validFlags := []byte{0x08, 0x09, 0x88, 0xFF}
+	for _, flags := range validFlags {
+		raw := []byte{flags, 0x00, 0x00, 0x00, 0x00, 0x12, 0x34, 0x00}
+		f := frame.NewFrame(raw)
+		handler, next, err := parse(f, &protocol.Desc{})
+		if err != nil {
+			t.Errorf("parse(flags=0x%02x) unexpected error: %v", flags, err)
+			continue
+		}
+		if next != fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET {
+			t.Errorf("parse(flags=0x%02x) next header = %v, want ETHERNET", flags, next)
+		}
+		if len(handler.Header()) != vxlanBytes {
+			t.Errorf("parse(flags=0x%02x) header len = %d, want %d", flags, len(handler.Header()), vxlanBytes)
+		}
+	}
+
+	invalidFlags := []byte{0x00, 0x01, 0x80, 0xF7}
+	for _, flags := range invalidFlags {
+		raw := []byte{flags, 0x00, 0x00, 0x00, 0x00, 0x12, 0x34, 0x00}
+		f := frame.NewFrame(raw)
+		if _, _, err := parse(f, &protocol.Desc{}); err == nil {
+			t.Errorf("parse(flags=0x%02x) expected error, got nil", flags)
+		}
+	}
+}
+

@@ -216,6 +216,13 @@ func parse(frame *frame.Frame, desc *protocol.Desc) (protocol.Handler, fwdpb.Pac
 	if frame.Len() < vxlanBytes {
 		return nil, fwdpb.PacketHeaderId_PACKET_HEADER_ID_NONE, fmt.Errorf("vxlan: parse failed, frame length %v too small to contain a VXLAN header", frame.Len())
 	}
+	flagsField, err := frame.Peek(flagsOffset, flagsBytes)
+	if err != nil {
+		return nil, fwdpb.PacketHeaderId_PACKET_HEADER_ID_NONE, fmt.Errorf("vxlan: unable to peek flags: %v", err)
+	}
+	if flags := flagsField[0]; flags&iFlag == 0 {
+		return nil, fwdpb.PacketHeaderId_PACKET_HEADER_ID_NONE, fmt.Errorf("vxlan: parse failed, invalid flags 0x%02x (I-bit not set)", flags)
+	}
 	header, err := frame.ReadHeader(vxlanBytes)
 	if err != nil {
 		return nil, fwdpb.PacketHeaderId_PACKET_HEADER_ID_NONE, fmt.Errorf("vxlan: unable read header: %v", err)
